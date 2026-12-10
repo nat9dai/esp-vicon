@@ -1,0 +1,4 @@
+# 1 ms ticks so the bridge loop polls every 1 ms
+CONFIG_FREERTOS_HZ=1000
+# UART ISR in IRAM so WiFi flash-cache misses don't stall it
+CONFIG_UART_ISR_IN_IRAM=y

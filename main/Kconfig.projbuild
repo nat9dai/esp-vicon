@@ -1,0 +1,44 @@
+menu "esp-vicon"
+
+    config WIFI_SSID
+        string "WiFi name (SSID)"
+        default "safmc-wifi"
+
+    config WIFI_PASSWORD
+        string "WiFi password"
+        default "CHANGE_ME"
+
+    config DRONE_IP
+        string "This drone's static IP"
+        default "192.168.1.222"
+        help
+            The laptop sends the Vicon pose here. Course rule: 192.168.1.(200 + drone ID).
+
+    config HOST_IP
+        string "Laptop IP (for QGroundControl)"
+        default "192.168.1.122"
+        help
+            PX4's MAVLink output is sent to this IP, UDP port 14550, so QGC can
+            watch the drone. Course rule: 192.168.1.(100 + drone ID).
+
+    config WIFI_GATEWAY
+        string "WiFi router IP"
+        default "192.168.1.1"
+
+    config WIFI_NETMASK
+        string "WiFi netmask"
+        default "255.255.255.0"
+
+    config PX4_TX_PIN
+        int "ESP32 TX pin (to PX4 RX)"
+        default 5
+
+    config PX4_RX_PIN
+        int "ESP32 RX pin (from PX4 TX)"
+        default 4
+
+    config PX4_BAUD
+        int "PX4 TELEM baud rate"
+        default 921600
+
+endmenu
