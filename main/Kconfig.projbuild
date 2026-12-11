@@ -41,4 +41,25 @@ menu "esp-vicon"
         int "PX4 TELEM baud rate"
         default 921600
 
+    config VICON_PORT
+        int "Vicon UDP Object Stream port (0 = off)"
+        default 51001
+        range 0 65535
+        help
+            Vicon Tracker sends poses here. Must match the port in Tracker's
+            UDP Object Stream settings. 0 turns it off (use laptop/vicon_bridge.py instead).
+
+    config VICON_OBJECT
+        string "Vicon object name"
+        default "cde1302"
+        help
+            Case-sensitive, exactly as named in Tracker.
+
+    config VICON_RATE_HZ
+        int "Max pose rate sent to PX4 (Hz)"
+        default 50
+        range 1 200
+        help
+            Vicon usually runs at 100+ Hz; PX4 wants 30-50 Hz.
+
 endmenu
