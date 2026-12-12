@@ -1,9 +1,10 @@
-// esp-vicon: feed Vicon poses to PX4 over WiFi, and bridge QGroundControl.
-//   Vicon Tracker UDP Object Stream --UDP 51001--> ESP32 --VISION_POSITION_ESTIMATE, UART--> PX4
-//   laptop MAVLink (QGC, laptop/vicon_bridge.py) --UDP 8888--> ESP32 --UART--> PX4
+// esp-vicon: feed OptiTrack Motive poses to PX4 over WiFi, and bridge QGroundControl.
+//   Motive VRPN server --TCP 3883--> ESP32 --VISION_POSITION_ESTIMATE, UART--> PX4
+//   laptop MAVLink (QGC) --UDP 8888--> ESP32 --UART--> PX4
 //   PX4 MAVLink --UART--> ESP32 --UDP--> HOST_IP:14550 (QGroundControl)
-// Only the Vicon path builds MAVLink here; the laptop paths pass bytes through untouched.
+// The ESP32 also sends its own status to QGC as STATUSTEXT, so problems show without USB.
 
+#include <stdio.h>
 #include <string.h>
 #include "driver/uart.h"
 #include "esp_log.h"
@@ -14,24 +15,33 @@
 #include "freertos/event_groups.h"
 #include "lwip/sockets.h"
 #include "nvs_flash.h"
-#include "vicon_udp.h"
+#include "mocap.h"
 
 #define PX4_UART      UART_NUM_1
-#define UDP_IN_PORT   8888   // vicon_bridge.py and QGC send here
+#define UDP_IN_PORT   8888   // QGC and other laptop MAVLink send here
 #define QGC_PORT      14550  // QGC listens here
 #define BUF_LEN       1024
-#define VICON_BUF_LEN 1500   // one Ethernet frame; larger Tracker packets would be IP-fragmented
 #define MAV_SYSID     1
-#define MAV_COMPID    197    // MAV_COMP_ID_VISUAL_INERTIAL_ODOMETRY, same as vicon_bridge.py
+#define MAV_COMPID    197    // MAV_COMP_ID_VISUAL_INERTIAL_ODOMETRY
 
 static const char *TAG = "esp-vicon";
 static EventGroupHandle_t s_wifi_events;
+
+// Newest pose from the VRPN task, for the main loop.
+static portMUX_TYPE s_pose_lock = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    double pos[3], q[4];  // Motive Z-up world: m, (x, y, z, w)
+    uint32_t seq;         // +1 per fresh report of our body
+    uint32_t stale;       // +1 per frozen report (not forwarded)
+} s_pose;
+static volatile bool s_vrpn_up;  // TCP connected and cookies swapped
+static vrpn_state_t s_vrpn;      // read by the main loop only for logs; names only ever grow
 
 static uint32_t ip_or_abort(const char *what, const char *s)
 {
     uint32_t a = esp_ip4addr_aton(s);
     if (a == IPADDR_NONE) {
-        ESP_LOGE(TAG, "Bad %s IP in menuconfig: '%s'", what, s);
+        ESP_LOGE(TAG, "Bad %s IP in the config: '%s'", what, s);
         abort();
     }
     return a;
@@ -54,7 +64,7 @@ static void wifi_connect(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_t *netif = esp_netif_create_default_wifi_sta();
 
-    // Static IP so the laptop and Vicon always know where the drone is.
+    // Static IP so the laptop and Motive always know where the drone is.
     esp_err_t err = esp_netif_dhcpc_stop(netif);
     if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
         ESP_ERROR_CHECK(err);
@@ -95,8 +105,11 @@ static void uart_init(void)
         .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(PX4_UART, 4096, 2048, 0, NULL, ESP_INTR_FLAG_IRAM));
+    ESP_ERROR_CHECK(uart_driver_install(PX4_UART, 8192, 2048, 0, NULL, ESP_INTR_FLAG_IRAM));  // 8 KB = 27 ms at 3 Mbaud
     ESP_ERROR_CHECK(uart_param_config(PX4_UART, &cfg));
+    // Empty the 128-byte FIFO at half full: at 3 Mbaud the default (120) leaves 27 us before bytes
+    // are lost, less than a WiFi interrupt can take.
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(PX4_UART, 64));
     ESP_ERROR_CHECK(uart_set_pin(PX4_UART, CONFIG_PX4_TX_PIN, CONFIG_PX4_RX_PIN,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_LOGI(TAG, "PX4 UART: TX=GPIO%d RX=GPIO%d @ %d baud",
@@ -118,6 +131,84 @@ static int udp_open(int port)
     return s;
 }
 
+static bool read_full(int s, uint8_t *buf, size_t n)
+{
+    while (n > 0) {
+        int r = recv(s, buf, n, 0);
+        if (r <= 0) {
+            return false;
+        }
+        buf += r;
+        n -= r;
+    }
+    return true;
+}
+
+// Keep one TCP connection to Motive's VRPN server and publish each fresh report of our body.
+static void vrpn_task(void *arg)
+{
+    const struct sockaddr_in motive = {
+        .sin_family      = AF_INET,
+        .sin_port        = htons(VRPN_PORT),
+        .sin_addr.s_addr = ip_or_abort("Motive", CONFIG_MOCAP_IP),
+    };
+    static uint8_t msg[512];
+    for (;;) {
+        int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        // Motive goes quiet while nothing is tracked, so probe instead of timing out reads:
+        // a dead link is dropped after ~5 s of unanswered keepalives.
+        int one = 1, idle = 2, intvl = 1, cnt = 3;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+        uint8_t cookie[VRPN_COOKIE_LEN];
+        vrpn_cookie(cookie);
+        if (connect(s, (const struct sockaddr *)&motive, sizeof(motive)) == 0 &&
+            send(s, cookie, sizeof(cookie), 0) == sizeof(cookie) &&
+            read_full(s, cookie, sizeof(cookie)) && vrpn_cookie_ok(cookie)) {
+            ESP_LOGI(TAG, "VRPN: connected to %s (%.16s)", CONFIG_MOCAP_IP, (const char *)cookie);
+            vrpn_init(&s_vrpn, CONFIG_MOCAP_BODY);
+            s_vrpn_up = true;
+            while (read_full(s, msg, VRPN_HDR_LEN)) {
+                size_t size = vrpn_msg_size(msg);
+                if (size == 0) {
+                    break;  // out of step with the stream: reconnect
+                }
+                if (size > sizeof(msg)) {  // not a tracker report: drop it
+                    size_t left = size - VRPN_HDR_LEN;
+                    while (left > 0 && read_full(s, msg, left < sizeof(msg) ? left : sizeof(msg))) {
+                        left -= left < sizeof(msg) ? left : sizeof(msg);
+                    }
+                    continue;
+                }
+                if (!read_full(s, msg + VRPN_HDR_LEN, size - VRPN_HDR_LEN)) {
+                    break;
+                }
+                double pos[3], q[4];
+                mocap_result_t r = vrpn_feed(&s_vrpn, msg, size, pos, q);
+                if (r == MOCAP_NONE) {
+                    continue;
+                }
+                taskENTER_CRITICAL(&s_pose_lock);
+                if (r == MOCAP_OK) {
+                    memcpy(s_pose.pos, pos, sizeof(pos));
+                    memcpy(s_pose.q, q, sizeof(q));
+                    s_pose.seq++;
+                } else {
+                    s_pose.stale++;
+                }
+                taskEXIT_CRITICAL(&s_pose_lock);
+            }
+            ESP_LOGW(TAG, "VRPN: connection to %s lost", CONFIG_MOCAP_IP);
+        }
+        s_vrpn_up = false;
+        close(s);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 void app_main(void)
 {
     esp_err_t err = nvs_flash_init();  // WiFi keeps its calibration in NVS
@@ -130,27 +221,25 @@ void app_main(void)
     uart_init();
     wifi_connect();
     int sock = udp_open(UDP_IN_PORT);
-    int vicon = CONFIG_VICON_PORT ? udp_open(CONFIG_VICON_PORT) : -1;
     struct sockaddr_in qgc = {
         .sin_family      = AF_INET,
         .sin_port        = htons(QGC_PORT),
         .sin_addr.s_addr = ip_or_abort("laptop", CONFIG_HOST_IP),
     };
     ESP_LOGI(TAG, "Bridge up: UDP :%d -> PX4, PX4 -> %s:%d", UDP_IN_PORT, CONFIG_HOST_IP, QGC_PORT);
-    if (vicon >= 0) {
-        ESP_LOGI(TAG, "Vicon: listening on UDP :%d for '%s', up to %d Hz to PX4",
-                 CONFIG_VICON_PORT, CONFIG_VICON_OBJECT, CONFIG_VICON_RATE_HZ);
-    }
 
-    static uint8_t buf[BUF_LEN], vbuf[VICON_BUF_LEN], mav[MAV_VISION_MAX_LEN];
-    static char names[128];
-    const int64_t period_us = 1000000 / CONFIG_VICON_RATE_HZ;
-    int64_t next_pose_us = 0;
-    double pose[6];
+    xTaskCreate(vrpn_task, "vrpn", 4096, NULL, 5, NULL);  // above app_main, so reports are read at once
+    ESP_LOGI(TAG, "Motive: reading VRPN from %s:%d for '%s', up to %d Hz to PX4",
+             CONFIG_MOCAP_IP, VRPN_PORT, CONFIG_MOCAP_BODY, CONFIG_MOCAP_RATE_HZ);
+
+    static uint8_t buf[BUF_LEN], mav[MAV_MAX_LEN];
+    static char status[96], last_status[96];
+    const int64_t period_us = 1000000 / CONFIG_MOCAP_RATE_HZ;
+    int64_t next_pose_us = 0, last_status_us = 0;
+    double mpos[3], mq[4];
     float pos[3] = {0}, att[3] = {0};
-    uint8_t seq = 0;
-    bool vicon_seen = false;
-    uint32_t to_px4 = 0, from_px4 = 0, v_pkts = 0, v_sent = 0, v_lost = 0, v_found = 0;
+    uint8_t seq_px4 = 0, seq_qgc = 0;  // one sequence per receiver, or each counts the other's as lost
+    uint32_t to_px4 = 0, from_px4 = 0, sent = 0, seen_seq = 0, log_seq = 0, log_stale = 0;
     TickType_t last_log = xTaskGetTickCount();
 
     for (;;) {
@@ -161,40 +250,29 @@ void app_main(void)
             to_px4 += n;
         }
 
-        // Vicon -> PX4. Read every queued packet (one frame can span several); keep the newest state.
+        // Motive -> PX4: take the newest report, if there is a new one.
+        int64_t now = esp_timer_get_time();
         bool fresh = false;
-        struct sockaddr_in from;
-        socklen_t from_len = sizeof(from);
-        while (vicon >= 0 &&
-               (n = recvfrom(vicon, vbuf, sizeof(vbuf), MSG_DONTWAIT, (struct sockaddr *)&from, &from_len)) > 0) {
-            if (!vicon_seen) {
-                ESP_LOGI(TAG, "Vicon stream arriving from %s", inet_ntoa(from.sin_addr));
-                vicon_seen = true;
-            }
-            v_pkts++;
-            vicon_result_t r = vicon_find(vbuf, n, CONFIG_VICON_OBJECT, pose);
-            if (r == VICON_OK) {
-                fresh = true;
-                v_found++;
-            } else if (r == VICON_OCCLUDED) {
-                fresh = false;  // never send an older pose after Vicon lost the drone
-                v_found++;
-                v_lost++;
-            } else {
-                vicon_names(vbuf, n, names, sizeof(names));
-            }
-            from_len = sizeof(from);
+        uint32_t reports, stale;
+        taskENTER_CRITICAL(&s_pose_lock);
+        if (s_pose.seq != seen_seq) {
+            fresh = true;
+            seen_seq = s_pose.seq;
+            memcpy(mpos, s_pose.pos, sizeof(mpos));
+            memcpy(mq, s_pose.q, sizeof(mq));
         }
+        reports = s_pose.seq - log_seq;
+        stale = s_pose.stale - log_stale;
+        taskEXIT_CRITICAL(&s_pose_lock);
 
         // Send on a fixed schedule; a little early is fine so input jitter doesn't halve the rate.
-        int64_t now = esp_timer_get_time();
         if (fresh && now >= next_pose_us - period_us / 8) {
-            vicon_to_px4(pose, pos, att);
+            enu_to_px4(mpos, mq, pos, att);
             // usec is in ESP32 boot time. PX4 stamps on arrival unless MAVLink timesync converged;
             // EKF2_EV_DELAY covers the lag.
-            size_t m = mav_vision_pack(mav, seq++, MAV_SYSID, MAV_COMPID, (uint64_t)now, pos, att);
+            size_t m = mav_vision_pack(mav, seq_px4++, MAV_SYSID, MAV_COMPID, (uint64_t)now, pos, att);
             uart_write_bytes(PX4_UART, mav, m);
-            v_sent++;
+            sent++;
             next_pose_us += period_us;
             if (next_pose_us <= now) {
                 next_pose_us = now + period_us;  // fell behind (gap in the stream): restart the schedule
@@ -212,23 +290,38 @@ void app_main(void)
             }
         }
 
-        // "laptop->PX4 0 B" means the laptop isn't reaching us; "PX4->QGC 0 B" means a wiring/baud problem.
         if (xTaskGetTickCount() - last_log >= pdMS_TO_TICKS(5000)) {
             ESP_LOGI(TAG, "last 5 s: laptop->PX4 %lu B, PX4->QGC %lu B",
                      (unsigned long)to_px4, (unsigned long)from_px4);
-            if (vicon >= 0) {
-                if (v_pkts == 0) {
-                    ESP_LOGW(TAG, "Vicon: no packets on UDP :%d. Check Tracker's UDP Object Stream IP and port.",
-                             CONFIG_VICON_PORT);
-                } else if (v_found == 0) {
-                    ESP_LOGW(TAG, "Vicon: '%s' not in stream. Objects seen: %s", CONFIG_VICON_OBJECT, names);
-                } else {
-                    ESP_LOGI(TAG, "Vicon: %lu pkts, %lu poses -> PX4, %lu lost | x=%+.2f y=%+.2f z=%+.2f m yaw=%+.1f deg",
-                             (unsigned long)v_pkts, (unsigned long)v_sent, (unsigned long)v_lost,
-                             pos[0], pos[1], pos[2], att[2] * 57.29578f);
-                }
+            uint8_t severity = 4;  // MAV_SEVERITY_WARNING
+            if (!s_vrpn_up) {
+                snprintf(status, sizeof(status), "Mocap: no VRPN from Motive %s", CONFIG_MOCAP_IP);
+            } else if (s_vrpn.sender < 0) {
+                snprintf(status, sizeof(status), "Mocap: no rigid body '%s'", CONFIG_MOCAP_BODY);
+                ESP_LOGW(TAG, "Motive rigid bodies: %s", s_vrpn.names[0] ? s_vrpn.names : "(none yet)");
+            } else if (reports == 0) {
+                snprintf(status, sizeof(status), "Mocap: '%s' not tracked%s", CONFIG_MOCAP_BODY,
+                         stale ? " (frozen)" : "");
+            } else {
+                snprintf(status, sizeof(status), "Mocap: tracking '%s'", CONFIG_MOCAP_BODY);
+                severity = 6;  // MAV_SEVERITY_INFO
+                ESP_LOGI(TAG, "Motive: %lu reports, %lu poses -> PX4, %lu frozen | x=%+.2f y=%+.2f z=%+.2f m yaw=%+.1f deg",
+                         (unsigned long)reports, (unsigned long)sent, (unsigned long)stale,
+                         pos[0], pos[1], pos[2], att[2] * 57.29578f);
             }
-            to_px4 = from_px4 = v_pkts = v_sent = v_lost = v_found = 0;
+            if (severity == 4) {
+                ESP_LOGW(TAG, "%s", status);
+            }
+            // Tell QGC when the status changes; repeat warnings every 30 s.
+            if (strcmp(status, last_status) != 0 || (severity == 4 && now - last_status_us > 30000000)) {
+                sendto(sock, mav, mav_statustext_pack(mav, seq_qgc++, MAV_SYSID, MAV_COMPID, severity, status),
+                       0, (struct sockaddr *)&qgc, sizeof(qgc));
+                strcpy(last_status, status);
+                last_status_us = now;
+            }
+            to_px4 = from_px4 = sent = 0;
+            log_seq += reports;
+            log_stale += stale;
             last_log = xTaskGetTickCount();
         }
 

@@ -2,21 +2,23 @@ menu "esp-vicon"
 
     config WIFI_SSID
         string "WiFi name (SSID)"
-        default "safmc-wifi"
+        default "CHANGE_ME"
 
     config WIFI_PASSWORD
         string "WiFi password"
         default "CHANGE_ME"
+        help
+            Set WiFi in sdkconfig.local (not in git), not here.
 
     config DRONE_IP
         string "This drone's static IP"
         default "192.168.1.222"
         help
-            The laptop sends the Vicon pose here. Course rule: 192.168.1.(200 + drone ID).
+            The drone's address on the WiFi. Course rule: 192.168.1.(200 + drone ID).
 
     config HOST_IP
         string "Laptop IP (for QGroundControl)"
-        default "192.168.1.122"
+        default "192.168.1.107"
         help
             PX4's MAVLink output is sent to this IP, UDP port 14550, so QGC can
             watch the drone. Course rule: 192.168.1.(100 + drone ID).
@@ -38,28 +40,28 @@ menu "esp-vicon"
         default 4
 
     config PX4_BAUD
-        int "PX4 TELEM baud rate"
-        default 921600
-
-    config VICON_PORT
-        int "Vicon UDP Object Stream port (0 = off)"
-        default 51001
-        range 0 65535
+        int "PX4 TELEM1 baud rate"
+        default 3000000
         help
-            Vicon Tracker sends poses here. Must match the port in Tracker's
-            UDP Object Stream settings. 0 turns it off (use laptop/vicon_bridge.py instead).
+            Must match PX4's SER_TEL1_BAUD (the ESP32 is on TELEM1).
 
-    config VICON_OBJECT
-        string "Vicon object name"
+    config MOCAP_IP
+        string "Motive PC IP"
+        default "192.168.1.2"
+        help
+            The PC running OptiTrack Motive. The ESP32 reads its VRPN server on TCP 3883.
+
+    config MOCAP_BODY
+        string "Motive rigid body name"
         default "cde1302"
         help
-            Case-sensitive, exactly as named in Tracker.
+            Case-sensitive, exactly as named in Motive (also its VRPN tracker name).
 
-    config VICON_RATE_HZ
+    config MOCAP_RATE_HZ
         int "Max pose rate sent to PX4 (Hz)"
         default 50
         range 1 200
         help
-            Vicon usually runs at 100+ Hz; PX4 wants 30-50 Hz.
+            Motive's VRPN sends about 120 Hz; PX4 wants 30-50 Hz.
 
 endmenu
