@@ -43,6 +43,16 @@ Reboot PX4 after changing these.
 
 To change the baud: set `SER_TEL1_BAUD` first (don't reboot), flash the ESP32, then power-cycle. QGC reaches PX4 over the same UART, so the other order cuts it off.
 
+## Circle trajectory
+
+```bash
+python3 laptop/circle.py --speed 1.0 --radius 1.5   # radius at most 1.75 m, speed at most 3 m/s
+```
+
+Type `ttt` (take off to 1.2 m in place, then fly to the origin), `ccc` (fly to (R, 0), then circle the origin), `lll` (brake at 4 m/s², along the circle if circling, fly back to the origin, descend at 0.3 m/s and disarm on touchdown). Everything stays in offboard with the takeoff heading held. The descent keeps sinking below the floor, because PX4 only detects touchdown while a descent is still commanded; PX4 Land mode is only a fallback 5 s after that, because it yaws the drone on entry. Ctrl+C hands over to PX4 Land; switching mode on the RC takes over at once.
+
+Setpoints run `--lead` seconds ahead (default 0.07) to cancel PX4's tracking lag, measured with `MPC_XY_P` 1.3; re-measure after retuning. The printed tracking error compares against the on-time setpoint. Moves follow min-jerk curves (peak 0.8 m/s, as in `realflight_ws` `offboard_state_machine`). PX4's messages reach the script on UDP 14540, so QGC can stay open. Needs `pip install pymavlink numpy`.
+
 ## Frame
 
 Same as the Jetson's `vicon_px4_bridge`: the VRPN world is read as ENU and turned into NED (PX4 x = VRPN y, y = VRPN x, z = −VRPN z), and the body goes FLU → FRD. A report that repeats exactly (a frozen pose) is not forwarded.
@@ -64,5 +74,6 @@ If Motive loses the drone, PX4 drifts on its IMU and fails safe. Keep the RC kil
 ## Tests
 
 ```bash
-python3 test/test_mocap.py   # VRPN parsing, frames, MAVLink; needs cc, pymavlink optional
+python3 test/test_mocap.py      # VRPN parsing, frames, MAVLink; needs cc, pymavlink optional
+python3 laptop/test_circle.py   # circle trajectory and state machine, no drone needed
 ```

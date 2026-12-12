@@ -1,7 +1,7 @@
 // esp-vicon: feed OptiTrack Motive poses to PX4 over WiFi, and bridge QGroundControl.
 //   Motive VRPN server --TCP 3883--> ESP32 --VISION_POSITION_ESTIMATE, UART--> PX4
 //   laptop MAVLink (QGC) --UDP 8888--> ESP32 --UART--> PX4
-//   PX4 MAVLink --UART--> ESP32 --UDP--> HOST_IP:14550 (QGroundControl)
+//   PX4 MAVLink --UART--> ESP32 --UDP--> HOST_IP:14550 (QGroundControl) and :14540 (laptop/circle.py)
 // The ESP32 also sends its own status to QGC as STATUSTEXT, so problems show without USB.
 
 #include <stdio.h>
@@ -20,6 +20,7 @@
 #define PX4_UART      UART_NUM_1
 #define UDP_IN_PORT   8888   // QGC and other laptop MAVLink send here
 #define QGC_PORT      14550  // QGC listens here
+#define SCRIPT_PORT   14540  // laptop scripts listen here, so they run next to QGC
 #define BUF_LEN       1024
 #define MAV_SYSID     1
 #define MAV_COMPID    197    // MAV_COMP_ID_VISUAL_INERTIAL_ODOMETRY
@@ -226,7 +227,9 @@ void app_main(void)
         .sin_port        = htons(QGC_PORT),
         .sin_addr.s_addr = ip_or_abort("laptop", CONFIG_HOST_IP),
     };
-    ESP_LOGI(TAG, "Bridge up: UDP :%d -> PX4, PX4 -> %s:%d", UDP_IN_PORT, CONFIG_HOST_IP, QGC_PORT);
+    struct sockaddr_in script = qgc;
+    script.sin_port = htons(SCRIPT_PORT);
+    ESP_LOGI(TAG, "Bridge up: UDP :%d -> PX4, PX4 -> %s:%d and :%d", UDP_IN_PORT, CONFIG_HOST_IP, QGC_PORT, SCRIPT_PORT);
 
     xTaskCreate(vrpn_task, "vrpn", 4096, NULL, 5, NULL);  // above app_main, so reports are read at once
     ESP_LOGI(TAG, "Motive: reading VRPN from %s:%d for '%s', up to %d Hz to PX4",
@@ -286,6 +289,7 @@ void app_main(void)
             n = uart_read_bytes(PX4_UART, buf, avail < sizeof(buf) ? avail : sizeof(buf), 0);
             if (n > 0) {
                 sendto(sock, buf, n, 0, (struct sockaddr *)&qgc, sizeof(qgc));
+                sendto(sock, buf, n, 0, (struct sockaddr *)&script, sizeof(script));
                 from_px4 += n;
             }
         }
